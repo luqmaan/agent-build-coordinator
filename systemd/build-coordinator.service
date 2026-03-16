@@ -1,0 +1,17 @@
+[Unit]
+Description=Agent Build Coordinator
+After=network.target
+
+[Service]
+Type=simple
+# Replace these values for your installation before enabling the service.
+User=app
+Group=app
+WorkingDirectory=/srv/example-app
+Environment=NODE_ENV=production
+ExecStart=/usr/bin/node /srv/example-app/agent-build-coordinator/daemon.ts /srv/example-app/coordinator.config.ts
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

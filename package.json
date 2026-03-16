@@ -1,0 +1,33 @@
+{
+  "name": "agent-build-coordinator",
+  "version": "0.1.0",
+  "description": "Single-host build and deploy coordinator for shared coding sessions",
+  "license": "MIT",
+  "type": "commonjs",
+  "bin": {
+    "agent-build-coordinator": "./cli.ts",
+    "agent-build-coordinator-daemon": "./daemon.ts"
+  },
+  "files": [
+    "*.ts",
+    "README.md",
+    "LICENSE",
+    "systemd/",
+    "examples/"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "@sentry/node": "^10.43.0",
+    "prom-client": "^15.1.3"
+  },
+  "optionalDependencies": {
+    "playwright": "^1.54.2"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "daemon": "node daemon.ts",
+    "status": "node cli.ts status"
+  }
+}
