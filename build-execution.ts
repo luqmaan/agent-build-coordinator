@@ -1,6 +1,42 @@
 'use strict';
 
 const { DEPLOYING_STEP_NAMES } = require('./build-manager.ts');
+const { spawnSync } = require('child_process');
+
+// Heuristic: does this error string look like a Postgres-saturation failure?
+// We saw "[API] /api/stores failed … server login has been failing" during the
+// 2026-04-15 incident — opaque on its own. When this matches we attach a
+// pg_stat_activity dump to the Telegram alert so on-call doesn't have to
+// re-derive the diagnosis.
+function looksLikeDbConnectionError(err) {
+  const s = String(err || '');
+  return (
+    s.includes('server login has been fail') ||
+    s.includes('server_login_retry') ||
+    s.includes('remaining connection slots') ||
+    s.includes('CONNECTION_CLOSED') ||
+    s.includes('localhost:6432') ||
+    s.includes('ECONNREFUSED')
+  );
+}
+
+// Optional project-specific diagnostic. Set BUILD_FAILURE_DIAGNOSTIC_CMD to a
+// shell command (e.g. "bash /path/to/psql-local.sh -c 'SELECT …'") and its
+// stdout is appended to the Telegram alert when a DB-style failure is detected.
+function captureDbDiagnostic() {
+  const cmd = process.env.BUILD_FAILURE_DIAGNOSTIC_CMD;
+  if (!cmd) return '(set BUILD_FAILURE_DIAGNOSTIC_CMD env var to enable)';
+  try {
+    const result = spawnSync('bash', ['-c', cmd], {
+      timeout: 10000,
+      encoding: 'utf8',
+    });
+    const out = (result.stdout || '').trim();
+    return out || (result.stderr || '').trim() || '(no diagnostic output)';
+  } catch (e) {
+    return `(diagnostic failed: ${e.message})`;
+  }
+}
 
 async function runBuildExecution({
   session,
@@ -168,7 +204,12 @@ async function runBuildExecution({
     });
     store.appendBuild(buildManager.lastBuild);
     metrics.observeBuild('failed', result.duration, failureReason);
-    notifier.send(`Build ${buildId} FAILED: ${result.error}`).catch(() => {});
+    let alertMsg = `Build ${buildId} FAILED: ${result.error}`;
+    if (looksLikeDbConnectionError(result.error)) {
+      const diag = captureDbDiagnostic();
+      alertMsg += `\n\nPostgres saturation suspected. pg_stat_activity (count|user|app|state):\n${diag}`;
+    }
+    notifier.send(alertMsg).catch(() => {});
   }
 
   if (isStillActive) {
