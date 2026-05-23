@@ -23,6 +23,8 @@ const https = require('https');
 const { EventEmitter } = require('events');
 const Sentry = require('@sentry/node');
 
+const STATIC_ASSET_MANIFEST = '.next/static-assets-manifest.txt';
+
 class Pipeline extends EventEmitter {
   constructor(config) {
     super();
@@ -225,6 +227,13 @@ class Pipeline extends EventEmitter {
     fs.mkdirSync(releasesDir, { recursive: true });
     fs.renameSync(artifactDir, releaseDir);
     log(`Release prepared at ${releaseDir}`);
+    this._prepareStaticAssetsForRelease(releaseDir, log);
+
+    // ── Merge static assets from previous releases ──────────────────────
+    // Clients that loaded HTML from a previous deploy reference old chunk
+    // hashes under /_next/static/. By merging old static assets into the
+    // new release, those URLs keep resolving instead of 404-ing.
+    this._mergeStaticFromPreviousReleases(releasesDir, releaseDir, deploy.keepReleases || 3, log);
 
     // ── Canary validation ───────────────────────────────────────────────
     if (deploy.canary) {
@@ -631,6 +640,181 @@ class Pipeline extends EventEmitter {
         });
       });
     });
+  }
+
+  /**
+   * Copy runtime .next/static/ assets from the last N previous releases into
+   * the new release so clients referencing old chunk hashes still resolve.
+   * Manifest-based copying avoids carrying forward stale inherited assets.
+   */
+  _mergeStaticFromPreviousReleases(releasesDir, newReleaseDir, keep, log) {
+    try {
+      const newReleaseName = path.basename(newReleaseDir);
+      const releases = fs.readdirSync(releasesDir)
+        .filter(d => d.startsWith('release-') && d !== newReleaseName)
+        .sort()
+        .reverse()
+        .slice(0, keep);
+
+      if (releases.length === 0) {
+        log('No previous releases to merge static assets from');
+        return;
+      }
+
+      const targetStatic = path.join(newReleaseDir, '.next', 'static');
+      if (!fs.existsSync(targetStatic)) {
+        log('WARNING: new release has no .next/static/ — skipping merge');
+        return;
+      }
+
+      for (const rel of releases) {
+        const srcRelease = path.join(releasesDir, rel);
+        const srcStatic = path.join(srcRelease, '.next', 'static');
+        if (!fs.existsSync(srcStatic)) {
+          log(`  Skip ${rel} (no .next/static/)`);
+          continue;
+        }
+        try {
+          const assets = this._readStaticAssetManifest(srcRelease) || this._deriveStaticAssetList(srcRelease);
+          if (assets.length === 0) {
+            log(`  Skip ${rel} (no static asset manifest entries)`);
+            continue;
+          }
+
+          let copied = 0;
+          let skipped = 0;
+          for (const relPath of assets) {
+            const result = this._copyStaticAsset(srcStatic, targetStatic, relPath);
+            if (result === 'copied') copied++;
+            else skipped++;
+          }
+          log(`  Merged ${copied} static assets from ${rel}${skipped ? ` (${skipped} skipped)` : ''}`);
+        } catch (err) {
+          log(`  Static asset merge from ${rel} skipped: ${err.message}`);
+        }
+      }
+    } catch (err) {
+      log(`WARNING: static asset merge failed (non-fatal): ${err.message}`);
+    }
+  }
+
+  _prepareStaticAssetsForRelease(releaseDir, log) {
+    const staticDir = path.join(releaseDir, '.next', 'static');
+    if (!fs.existsSync(staticDir)) return;
+
+    const relPaths = this._walkFiles(staticDir)
+      .map((file) => path.relative(staticDir, file).split(path.sep).join('/'))
+      .filter((relPath) => !this._isDiscardableStaticAsset(relPath))
+      .sort();
+
+    const manifestPath = path.join(releaseDir, STATIC_ASSET_MANIFEST);
+    fs.writeFileSync(manifestPath, `${relPaths.join('\n')}\n`);
+    log(`Static asset manifest: ${relPaths.length} files`);
+
+    let pruned = 0;
+    for (const file of this._walkFiles(staticDir)) {
+      const relPath = path.relative(staticDir, file).split(path.sep).join('/');
+      if (!this._isDiscardableStaticAsset(relPath)) continue;
+      fs.rmSync(file, { force: true });
+      pruned++;
+    }
+    if (pruned > 0) {
+      log(`Pruned ${pruned} non-runtime static assets from release`);
+    }
+  }
+
+  _readStaticAssetManifest(releaseDir) {
+    const manifestPath = path.join(releaseDir, STATIC_ASSET_MANIFEST);
+    if (!fs.existsSync(manifestPath)) return null;
+
+    return fs.readFileSync(manifestPath, 'utf8')
+      .split(/\r?\n/)
+      .map((line) => this._normalizeStaticAssetPath(line))
+      .filter(Boolean);
+  }
+
+  _deriveStaticAssetList(releaseDir) {
+    const staticDir = path.join(releaseDir, '.next', 'static');
+    const assets = new Set();
+
+    for (const manifest of ['build-manifest.json', 'app-build-manifest.json']) {
+      const manifestPath = path.join(releaseDir, '.next', manifest);
+      if (!fs.existsSync(manifestPath)) continue;
+      try {
+        this._collectStaticAssetStrings(JSON.parse(fs.readFileSync(manifestPath, 'utf8')), assets);
+      } catch {}
+    }
+
+    for (const subdir of ['css', 'media']) {
+      const dir = path.join(staticDir, subdir);
+      if (!fs.existsSync(dir)) continue;
+      for (const file of this._walkFiles(dir)) {
+        const relPath = path.relative(staticDir, file).split(path.sep).join('/');
+        if (!this._isDiscardableStaticAsset(relPath)) assets.add(relPath);
+      }
+    }
+
+    return Array.from(assets).sort();
+  }
+
+  _collectStaticAssetStrings(value, assets) {
+    if (typeof value === 'string') {
+      const relPath = this._normalizeStaticAssetPath(value);
+      if (relPath && !this._isDiscardableStaticAsset(relPath)) assets.add(relPath);
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) this._collectStaticAssetStrings(item, assets);
+      return;
+    }
+    if (value && typeof value === 'object') {
+      for (const item of Object.values(value)) this._collectStaticAssetStrings(item, assets);
+    }
+  }
+
+  _normalizeStaticAssetPath(value) {
+    if (typeof value !== 'string') return null;
+    let relPath = value.replace(/^\/+/, '');
+    if (relPath.startsWith('_next/static/')) relPath = relPath.slice('_next/static/'.length);
+    if (relPath.startsWith('static/')) relPath = relPath.slice('static/'.length);
+    if (!relPath || relPath.startsWith('../') || path.isAbsolute(relPath)) return null;
+    return relPath;
+  }
+
+  _isDiscardableStaticAsset(relPath) {
+    return relPath.endsWith('.map') ||
+      relPath.endsWith('.hot-update.js') ||
+      relPath.endsWith('.hot-update.json');
+  }
+
+  _copyStaticAsset(srcStatic, targetStatic, relPath) {
+    const normalized = this._normalizeStaticAssetPath(relPath);
+    if (!normalized || this._isDiscardableStaticAsset(normalized)) return 'skipped';
+
+    const src = path.join(srcStatic, normalized);
+    const dest = path.join(targetStatic, normalized);
+    if (!src.startsWith(srcStatic + path.sep) || !dest.startsWith(targetStatic + path.sep)) {
+      return 'skipped';
+    }
+    if (!fs.existsSync(src) || fs.existsSync(dest)) return 'skipped';
+
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(src, dest);
+    return 'copied';
+  }
+
+  _walkFiles(dir) {
+    const files = [];
+    const stack = [dir];
+    while (stack.length > 0) {
+      const current = stack.pop();
+      for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+        const fullPath = path.join(current, entry.name);
+        if (entry.isDirectory()) stack.push(fullPath);
+        else if (entry.isFile()) files.push(fullPath);
+      }
+    }
+    return files;
   }
 
   _cleanupReleases(releasesDir, keep, currentLink, log) {

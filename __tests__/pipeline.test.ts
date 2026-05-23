@@ -283,6 +283,62 @@ describe('Pipeline', () => {
     expect(fs.existsSync(path.join(tmpDir, 'post-deploy.txt'))).toBe(true);
   });
 
+  // ── Static asset retention ────────────────────────────────────────────
+
+  it('prepares static asset manifests and prunes non-runtime static files', () => {
+    const releaseDir = path.join(tmpDir, 'release-20260523120000');
+    fs.mkdirSync(path.join(releaseDir, '.next/static/chunks'), { recursive: true });
+    fs.mkdirSync(path.join(releaseDir, '.next/static/css'), { recursive: true });
+    fs.writeFileSync(path.join(releaseDir, '.next/static/chunks/app.js'), 'runtime');
+    fs.writeFileSync(path.join(releaseDir, '.next/static/chunks/app.js.map'), 'source-map');
+    fs.writeFileSync(path.join(releaseDir, '.next/static/chunks/app.hot-update.js'), 'hot-update');
+    fs.writeFileSync(path.join(releaseDir, '.next/static/chunks/app.hot-update.json'), '{}');
+    fs.writeFileSync(path.join(releaseDir, '.next/static/css/app.css'), 'css');
+
+    const pipeline = new Pipeline(makeConfig());
+    pipeline._prepareStaticAssetsForRelease(releaseDir, () => {});
+
+    const manifest = fs.readFileSync(path.join(releaseDir, '.next/static-assets-manifest.txt'), 'utf8')
+      .trim()
+      .split('\n');
+    expect(manifest).toEqual(['chunks/app.js', 'css/app.css']);
+    expect(fs.existsSync(path.join(releaseDir, '.next/static/chunks/app.js'))).toBe(true);
+    expect(fs.existsSync(path.join(releaseDir, '.next/static/css/app.css'))).toBe(true);
+    expect(fs.existsSync(path.join(releaseDir, '.next/static/chunks/app.js.map'))).toBe(false);
+    expect(fs.existsSync(path.join(releaseDir, '.next/static/chunks/app.hot-update.js'))).toBe(false);
+    expect(fs.existsSync(path.join(releaseDir, '.next/static/chunks/app.hot-update.json'))).toBe(false);
+  });
+
+  it('merges only direct runtime assets from previous release manifests', () => {
+    const releasesDir = path.join(tmpDir, 'releases');
+    const previousDir = path.join(releasesDir, 'release-20260523110000');
+    const newDir = path.join(releasesDir, 'release-20260523120000');
+    fs.mkdirSync(path.join(previousDir, '.next/static/chunks'), { recursive: true });
+    fs.mkdirSync(path.join(previousDir, '.next/static/css'), { recursive: true });
+    fs.mkdirSync(path.join(newDir, '.next/static/chunks'), { recursive: true });
+
+    fs.writeFileSync(path.join(previousDir, '.next/static/chunks/previous.js'), 'previous-runtime');
+    fs.writeFileSync(path.join(previousDir, '.next/static/chunks/inherited-stale.js'), 'old-runtime');
+    fs.writeFileSync(path.join(previousDir, '.next/static/chunks/previous.js.map'), 'source-map');
+    fs.writeFileSync(path.join(previousDir, '.next/static/css/previous.css'), 'previous-css');
+    fs.writeFileSync(path.join(previousDir, '.next/static-assets-manifest.txt'), [
+      'chunks/previous.js',
+      'chunks/previous.js.map',
+      'css/previous.css',
+      '',
+    ].join('\n'));
+    fs.writeFileSync(path.join(newDir, '.next/static/chunks/current.js'), 'current-runtime');
+
+    const pipeline = new Pipeline(makeConfig());
+    pipeline._mergeStaticFromPreviousReleases(releasesDir, newDir, 3, () => {});
+
+    expect(fs.existsSync(path.join(newDir, '.next/static/chunks/current.js'))).toBe(true);
+    expect(fs.existsSync(path.join(newDir, '.next/static/chunks/previous.js'))).toBe(true);
+    expect(fs.existsSync(path.join(newDir, '.next/static/css/previous.css'))).toBe(true);
+    expect(fs.existsSync(path.join(newDir, '.next/static/chunks/previous.js.map'))).toBe(false);
+    expect(fs.existsSync(path.join(newDir, '.next/static/chunks/inherited-stale.js'))).toBe(false);
+  });
+
   // ── Environment variables ─────────────────────────────────────────────
 
   it('passes custom env vars to commands', async () => {
